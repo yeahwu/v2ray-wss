@@ -2,7 +2,7 @@
 #
 # represents3 一键安装管理脚本
 # 项目地址：https://github.com/yeahwu/represents3
-# 功能：Go 语言编写的 HTTPS 正向代理，支持 CONNECT 隧道、自动 Let's Encrypt 证书、Basic 认证
+# 功能：Go 语言编写的高性能 HTTPS 正向代理（支持 HTTP/2 & HTTP/1.1 CONNECT、自动 ACME 证书、防探测与 SSRF 防护）
 #
 
 set -euo pipefail
@@ -18,15 +18,16 @@ INSTALL_DIR="/usr/local/bin"
 CONFIG_DIR="/etc/represents3"
 DATA_DIR="/var/lib/represents3"
 SERVICE_NAME="represents3"
+SERVICE_USER="represents3"
 BINARY_NAME="represents3"
 REPO="yeahwu/represents3"
 API_URL="https://api.github.com/repos/${REPO}/releases/latest"
-TMP_FILE=""
+TMP_DIR=""
 
 # ===================== 清理钩子 =====================
 cleanup() {
-    if [[ -n "${TMP_FILE:-}" && -e "$TMP_FILE" ]]; then
-        rm -f "$TMP_FILE"
+    if [[ -n "${TMP_DIR:-}" && -d "$TMP_DIR" ]]; then
+        rm -rf "$TMP_DIR"
     fi
 }
 trap cleanup EXIT
@@ -36,9 +37,24 @@ info()  { echo -e "${GREEN}[INFO]${PLAIN} $*"; }
 warn()  { echo -e "${YELLOW}[WARN]${PLAIN} $*"; }
 error() { echo -e "${RED}[ERROR]${PLAIN} $*" >&2; }
 
+# 兼容管道运行 (curl ... | sudo bash) 的交互式读取
+prompt_read() {
+    local prompt="$1"
+    local __var="$2"
+    local input=""
+    if [[ -t 0 ]]; then
+        read -rp "$prompt" input || return 1
+    elif [[ -r /dev/tty ]]; then
+        read -rp "$prompt" input </dev/tty || return 1
+    else
+        return 1
+    fi
+    printf -v "$__var" '%s' "$input"
+}
+
 check_root() {
     if [[ $EUID -ne 0 ]]; then
-        error "请以 root 用户运行此脚本！"
+        error "请以 root 用户运行此脚本（例如 sudo bash $0）！"
         exit 1
     fi
 }
@@ -78,14 +94,45 @@ get_arch() {
     esac
 }
 
-# 安全读取配置文件中的值（兼容不存在的键和值中包含 '='）
+get_installed_version() {
+    if [[ -x "${INSTALL_DIR}/${BINARY_NAME}" ]]; then
+        local out
+        out=$("${INSTALL_DIR}/${BINARY_NAME}" --version 2>/dev/null || true)
+        if [[ -n "$out" ]]; then
+            printf '%s' "$out" | awk '{print $2}'
+            return 0
+        fi
+        printf 'unknown'
+    else
+        printf '未安装'
+    fi
+}
+
+# 安全读取配置文件中的值（兼容 export 前缀、单双引号包裹以及空白后的行内注释）
 get_env_val() {
     local key="$1"
     local file="${CONFIG_DIR}/env"
     [[ -r "$file" ]] || return 0
-    local line
-    line=$(grep -E "^${key}=" "$file" | tail -n 1 || true)
-    printf '%s' "${line#*=}"
+
+    local line val
+    line=$(grep -E "^(export[[:space:]]+)?${key}=" "$file" | tail -n 1 || true)
+    [[ -n "$line" ]] || return 0
+
+    val="${line#*=}"
+    val="${val#"${val%%[![:space:]]*}"}"
+
+    if [[ "$val" =~ ^\"(.*)\"([[:space:]]*#.*)?$ ]]; then
+        printf '%s' "${BASH_REMATCH[1]}"
+        return 0
+    fi
+    if [[ "$val" =~ ^\'([^\']*)\'([[:space:]]*#.*)?$ ]]; then
+        printf '%s' "${BASH_REMATCH[1]}"
+        return 0
+    fi
+
+    # 仅剥离空白后的 # 行内注释，保留密码内部的 #
+    val=$(printf '%s' "$val" | sed -E 's/[[:space:]]+#.*$//; s/[[:space:]]+$//')
+    printf '%s' "$val"
 }
 
 validate_domains() {
@@ -98,20 +145,69 @@ validate_domains() {
         if [[ ! "$d" =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$ ]]; then
             return 1
         fi
+        if [[ "${d,,}" == "example.com" || "${d,,}" == *.example.com ]]; then
+            return 1
+        fi
     done
     return 0
 }
 
+validate_port() {
+    local p="$1"
+    [[ "$p" =~ ^[0-9]+$ ]] && (( p >= 1 && p <= 65535 ))
+}
+
+extract_port() {
+    local addr="$1"
+    [[ -z "$addr" || "${addr,,}" == "off" ]] && return 0
+    printf '%s' "${addr##*:}"
+}
+
 check_ports() {
     command -v ss &>/dev/null || return 0
-    local port conflict
-    for port in 80 443; do
+
+    local listen_http listen_https p port conflict
+    local ports=()
+
+    listen_http=$(get_env_val "LISTEN_HTTP")
+    listen_https=$(get_env_val "LISTEN_HTTPS")
+
+    p=$(extract_port "${listen_http:-:80}")
+    [[ -n "$p" ]] && ports+=("$p")
+
+    p=$(extract_port "${listen_https:-:443}")
+    [[ -n "$p" ]] && ports+=("$p")
+
+    (( ${#ports[@]} > 0 )) || return 0
+
+    for port in "${ports[@]}"; do
         conflict=$(ss -tlnp "sport = :${port}" 2>/dev/null | grep -v '^State' | grep -v "\"${BINARY_NAME}\"" || true)
         if [[ -n "$conflict" ]]; then
             warn "端口 ${port} 已被其他进程占用，可能导致服务启动或证书申请失败："
             echo "$conflict"
         fi
     done
+}
+
+ensure_service_user_and_dirs() {
+    if ! id -u "$SERVICE_USER" &>/dev/null; then
+        local nologin_shell="/usr/sbin/nologin"
+        [[ -x "$nologin_shell" ]] || nologin_shell="/sbin/nologin"
+        [[ -x "$nologin_shell" ]] || nologin_shell="/bin/false"
+        useradd --system --no-create-home --shell "$nologin_shell" "$SERVICE_USER"
+        info "已创建专用系统用户: ${SERVICE_USER}"
+    fi
+
+    install -d -m 0750 -o root -g "$SERVICE_USER" "$CONFIG_DIR"
+    install -d -m 0700 -o "$SERVICE_USER" -g "$SERVICE_USER" "$DATA_DIR"
+    install -d -m 0700 -o "$SERVICE_USER" -g "$SERVICE_USER" "${DATA_DIR}/cert-cache"
+
+    # 兼容旧版以 root 运行遗留的文件属主，确保降权后仍可读写配置和证书缓存
+    chown -R "${SERVICE_USER}:${SERVICE_USER}" "$DATA_DIR"
+    if [[ -f "${CONFIG_DIR}/env" ]]; then
+        chown "${SERVICE_USER}:${SERVICE_USER}" "${CONFIG_DIR}/env"
+        chmod 0600 "${CONFIG_DIR}/env"
+    fi
 }
 
 # ===================== 依赖安装 =====================
@@ -131,7 +227,7 @@ install_dependencies() {
     elif command -v pacman &>/dev/null; then
         pacman -Sy --needed --noconfirm curl ca-certificates
     else
-        error "未识别的包管理器，请先手动安装 curl 后重试"
+        error "未识别的包管理器，请先手动安装 curl 和 ca-certificates 后重试"
         exit 1
     fi
 }
@@ -165,7 +261,7 @@ get_latest_version() {
 
 # ===================== 下载安装二进制 =====================
 download_and_install() {
-    local os arch version download_url asset_name
+    local os arch version asset_name base_url download_url sums_url tmp_bin tmp_sums ver_out
 
     os=$(get_os)
     arch=$(get_arch)
@@ -179,17 +275,17 @@ download_and_install() {
         exit 1
     fi
 
-    info "最新版本: ${version}"
+    info "目标版本: ${version}"
 
     asset_name="${BINARY_NAME}-${version}-${os}-${arch}"
-    download_url="https://github.com/${REPO}/releases/download/${version}/${asset_name}"
-
-    info "下载地址: ${download_url}"
-    info "正在下载..."
+    base_url="https://github.com/${REPO}/releases/download/${version}"
+    download_url="${base_url}/${asset_name}"
+    sums_url="${base_url}/SHA256SUMS.txt"
 
     install -d -m 0755 "$INSTALL_DIR"
-    # 在目标同目录创建临时文件，便于后续 mv 原子替换运行中的二进制
-    TMP_FILE=$(mktemp "${INSTALL_DIR}/.${BINARY_NAME}.XXXXXX")
+    TMP_DIR=$(mktemp -d "${INSTALL_DIR}/.${BINARY_NAME}-tmp.XXXXXX")
+    tmp_bin="${TMP_DIR}/${asset_name}"
+    tmp_sums="${TMP_DIR}/SHA256SUMS.txt"
 
     local curl_opts=(-fL)
     if [[ -t 1 ]]; then
@@ -198,29 +294,49 @@ download_and_install() {
         curl_opts+=(-sS)
     fi
 
-    if ! curl "${curl_opts[@]}" -o "$TMP_FILE" "$download_url" || [[ ! -s "$TMP_FILE" ]]; then
-        error "下载失败！请检查网络或确认是否存在 ${os}/${arch} 的预编译版本"
+    info "下载地址: ${download_url}"
+    if ! curl "${curl_opts[@]}" -o "$tmp_bin" "$download_url" || [[ ! -s "$tmp_bin" ]]; then
+        error "下载失败！请检查网络或确认 Release 中是否存在 ${asset_name}"
         exit 1
     fi
 
-    chmod 0755 "$TMP_FILE"
-    mv -f "$TMP_FILE" "${INSTALL_DIR}/${BINARY_NAME}"
-    TMP_FILE=""
+    # 若 Release 包含 SHA256SUMS.txt 则严格校验完整性
+    if curl -fsSL -o "$tmp_sums" "$sums_url" 2>/dev/null && [[ -s "$tmp_sums" ]]; then
+        if command -v sha256sum &>/dev/null; then
+            info "正在校验 SHA-256 签名..."
+            if ! (cd "$TMP_DIR" && grep -F " ${asset_name}" SHA256SUMS.txt | sha256sum -c - --status); then
+                error "二进制文件 SHA-256 校验失败，已中止安装！"
+                exit 1
+            fi
+            info "SHA-256 校验通过"
+        fi
+    else
+        warn "未找到 SHA256SUMS.txt，跳过哈希校验"
+    fi
 
-    info "二进制文件已安装到: ${INSTALL_DIR}/${BINARY_NAME} (${version})"
+    chmod 0755 "$tmp_bin"
+
+    # 自检二进制是否可在当前架构正常运行
+    if ver_out=$("$tmp_bin" --version 2>/dev/null); then
+        info "二进制自检通过: ${ver_out}"
+    fi
+
+    # 同目录 mv 原子替换正在运行的二进制
+    mv -f "$tmp_bin" "${INSTALL_DIR}/${BINARY_NAME}"
+    rm -rf "$TMP_DIR"
+    TMP_DIR=""
+
+    info "二进制文件已安装到: ${INSTALL_DIR}/${BINARY_NAME}"
 }
 
 # ===================== 配置文件 =====================
 configure() {
     info "配置 represents3..."
-
-    install -d -m 0755 "$CONFIG_DIR"
-    install -d -m 0755 "$DATA_DIR"
-    install -d -m 0755 "${DATA_DIR}/cert-cache"
+    ensure_service_user_and_dirs
 
     if [[ -f "${CONFIG_DIR}/env" ]]; then
         local overwrite=""
-        read -rp "检测到已有配置文件 ${CONFIG_DIR}/env，是否重新生成并覆盖？[y/N]: " overwrite || overwrite=""
+        prompt_read "检测到已有配置文件 ${CONFIG_DIR}/env，是否重新生成并覆盖？[y/N]: " overwrite || overwrite=""
         if [[ ! "$overwrite" =~ ^[Yy]$ ]]; then
             info "保留现有配置文件: ${CONFIG_DIR}/env"
             return 0
@@ -231,54 +347,90 @@ configure() {
     echo -e "${CYAN}========== 配置 HTTPS 正向代理 ==========${PLAIN}"
     echo ""
 
-    # 域名输入与校验
+    # 1. 域名输入与校验（禁止使用 example.com）
     local domain=""
     while true; do
-        read -rp "请输入已 DNS 解析到本服务器的域名（多域名用逗号分隔）: " domain || exit 1
-        # 去除空白、协议前缀及尾部斜杠
+        prompt_read "请输入已 DNS 解析到本机的域名（多域名用逗号分隔）: " domain || exit 1
         domain=$(printf '%s' "$domain" | tr -d '[:space:]' | sed -E 's#^[Hh][Tt][Tt][Pp][Ss]?://##; s#/+$##')
         if [[ -n "$domain" ]] && validate_domains "$domain"; then
             break
         fi
-        warn "域名格式无效，请重新输入（例如: proxy.example.com）"
+        warn "域名格式无效（且不能使用 example.com），请重新输入（例如: proxy.yourdomain.com）"
     done
 
-    # 固定用户名 + 随机16位密码
+    # 2. HTTPS 监听端口（支持非 443 端口）
+    local https_port=""
+    while true; do
+        prompt_read "请输入 HTTPS 代理监听端口 [回车默认 443]: " https_port || exit 1
+        https_port=$(printf '%s' "$https_port" | tr -d '[:space:]')
+        https_port="${https_port:-443}"
+        if validate_port "$https_port"; then
+            break
+        fi
+        warn "端口号无效，请输入 1-65535 之间的整数"
+    done
+
+    # 3. ACME HTTP-01 选项（端口为 443 时支持 TLS-ALPN-01 免 80 端口；非 443 端口需 80 端口签证书）
+    local listen_http=":80"
+    if [[ "$https_port" == "443" ]]; then
+        local disable_http80=""
+        prompt_read "是否开启 80 端口辅助证书验证？(若 80 被占用可选 n，仅靠 443 TLS-ALPN-01 签发) [Y/n]: " disable_http80 || disable_http80=""
+        if [[ "$disable_http80" =~ ^[Nn]$ ]]; then
+            listen_http="off"
+        fi
+    fi
+
+    # 4. ACME 联系邮箱（默认留空，避免无效邮箱导致拒签）
+    local acme_email=""
+    while true; do
+        prompt_read "请输入 Let's Encrypt 通知邮箱 [推荐直接回车留空]: " acme_email || exit 1
+        acme_email=$(printf '%s' "$acme_email" | tr -d '[:space:]')
+        if [[ -z "$acme_email" ]]; then
+            break
+        fi
+        if [[ "$acme_email" =~ ^[^@]+@[^@]+\.[^@]+$ ]] && [[ "${acme_email,,}" != *@example.com ]]; then
+            break
+        fi
+        warn "邮箱格式无效或使用了保留域名 example.com，请重输或直接回车留空"
+    done
+
+    # 固定用户名 + 随机 16 位密码
     local proxy_user="represents3"
     local proxy_pass
     proxy_pass=$(set +o pipefail; LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c 16)
 
-    # 多域名时取第一个域名生成合法的 ACME 邮箱
-    local primary_domain="${domain%%,*}"
-    local acme_email="acme@${primary_domain}"
-
-    # 端口固定 443
-    local listen_https=":443"
-
-    # 先以 0600 权限创建再写入，避免密钥短暂暴露
-    install -m 0600 -o root -g root /dev/null "${CONFIG_DIR}/env"
+    # 先以 0600 权限创建再写入，防止凭据短暂暴露
+    install -m 0600 -o "$SERVICE_USER" -g "$SERVICE_USER" /dev/null "${CONFIG_DIR}/env"
     cat > "${CONFIG_DIR}/env" <<EOF
 # represents3 配置文件
 # 由安装脚本自动生成于 $(date '+%Y-%m-%d %H:%M:%S')
 
-# 域名 (必填，多个域名用逗号分隔)
+# 必填：证书与代理域名，多个域名用英文逗号分隔
 PROXY_DOMAINS=${domain}
 
-# 代理认证 (强烈建议设置)
+# Basic Auth 认证凭据（同时设置或同时为空）
 PROXY_USER=${proxy_user}
-PROXY_PASS=${proxy_pass}
+PROXY_PASS='${proxy_pass}'
 
-# ACME / Let's Encrypt 设置
+# 安全设置
+ALLOW_NO_AUTH=false
+ALLOW_PRIVATE_IPS=false
+
+# ACME / Let's Encrypt 设置（留空或填写真实邮箱，切勿使用 @example.com）
 ACME_EMAIL=${acme_email}
 ACME_STAGING=false
-
-# 运行配置
 CERT_CACHE_DIR=${DATA_DIR}/cert-cache
-LISTEN_HTTP=:80
-LISTEN_HTTPS=${listen_https}
-UPSTREAM_DIAL_TIMEOUT=10s
 
-# 日志: LOG_LEVEL=debug|info|warn|error, LOG_FORMAT=text|json
+# 监听地址（LISTEN_HTTP=off 时关闭 80 端口，仅通过 443 TLS-ALPN-01 验证）
+LISTEN_HTTP=${listen_http}
+LISTEN_HTTPS=:${https_port}
+
+# 连接与并发调优
+UPSTREAM_DIAL_TIMEOUT=10s
+TUNNEL_IDLE_TIMEOUT=5m
+MAX_CONCURRENT_TUNNELS=4096
+
+# 日志配置: LOG_LEVEL=debug|info|warn|error, LOG_FORMAT=text|json
 LOG_LEVEL=info
 LOG_FORMAT=text
 LOG_SOURCE=false
@@ -288,28 +440,52 @@ EOF
 }
 
 # ===================== systemd 服务 =====================
-install_service() {
-    info "配置 systemd 服务..."
-    check_ports
-
+write_service_unit() {
     cat > "/etc/systemd/system/${SERVICE_NAME}.service" <<EOF
 [Unit]
-Description=represents3 HTTPS Forward Proxy
+Description=represents3 HTTPS Forward Proxy (HTTP/2 & HTTP/1.1)
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
+User=${SERVICE_USER}
+Group=${SERVICE_USER}
 WorkingDirectory=${DATA_DIR}
-EnvironmentFile=-${CONFIG_DIR}/env
-ExecStart=${INSTALL_DIR}/${BINARY_NAME}
-Restart=always
-RestartSec=2
+ExecStart=${INSTALL_DIR}/${BINARY_NAME} --config ${CONFIG_DIR}/env
+
+StateDirectory=${SERVICE_NAME}
+StateDirectoryMode=0700
+
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+
 LimitNOFILE=65535
+KillSignal=SIGTERM
+TimeoutStopSec=15s
+
+Restart=on-failure
+RestartSec=5s
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=${DATA_DIR}
+
+StandardOutput=journal
+StandardError=journal
 
 [Install]
 WantedBy=multi-user.target
 EOF
+}
+
+install_service() {
+    info "配置 systemd 服务..."
+    ensure_service_user_and_dirs
+    check_ports
+    write_service_unit
 
     systemctl daemon-reload
     systemctl enable "$SERVICE_NAME"
@@ -319,20 +495,22 @@ EOF
     if systemctl is-active --quiet "$SERVICE_NAME"; then
         info "服务启动成功！"
     else
-        warn "服务启动可能失败，请检查日志: journalctl -u ${SERVICE_NAME} -f"
+        warn "服务启动可能失败，请检查日志: journalctl -u ${SERVICE_NAME} -n 50 --no-pager"
     fi
 }
 
 # ===================== 状态信息 =====================
 show_info() {
-    local domain primary_domain proxy_user proxy_pass listen_https port tag
+    local ver domain primary_domain proxy_user proxy_pass listen_https listen_http port tag
 
+    ver=$(get_installed_version)
     domain=$(get_env_val "PROXY_DOMAINS")
     primary_domain="${domain%%,*}"
     proxy_user=$(get_env_val "PROXY_USER")
     proxy_pass=$(get_env_val "PROXY_PASS")
     listen_https=$(get_env_val "LISTEN_HTTPS")
-    port="${listen_https#:}"
+    listen_http=$(get_env_val "LISTEN_HTTP")
+    port=$(extract_port "${listen_https:-:443}")
     port="${port:-443}"
     tag=$(set +o pipefail; LC_ALL=C tr -dc 'a-z0-9' </dev/urandom | head -c 6)
 
@@ -341,13 +519,21 @@ show_info() {
     echo -e "${CYAN}  represents3 HTTPS 正向代理 配置信息${PLAIN}"
     echo -e "${CYAN}================================================${PLAIN}"
     echo ""
+    echo -e "  当前版本:   ${GREEN}${ver}${PLAIN}"
     echo -e "  域名:       ${GREEN}${domain}${PLAIN}"
-    echo -e "  端口:       ${GREEN}${port}${PLAIN}"
+    echo -e "  HTTPS 端口: ${GREEN}${port}${PLAIN} (HTTP/2 & HTTP/1.1)"
+    echo -e "  ACME 80口:  ${GREEN}${listen_http:-:80}${PLAIN}"
     echo -e "  用户名:     ${GREEN}${proxy_user}${PLAIN}"
     echo -e "  密码:       ${GREEN}${proxy_pass}${PLAIN}"
     echo ""
     echo -e "  ${YELLOW}Quantumult X 节点配置:${PLAIN}"
     echo -e "  http=${primary_domain}:${port}, username=${proxy_user}, password=${proxy_pass}, over-tls=true, tls-verification=true, tls-host=${primary_domain}, udp-relay=false, tls13=true, tag=${tag}"
+    echo ""
+    echo -e "  ${YELLOW}Surge / Loon 节点配置:${PLAIN}"
+    echo -e "  ${tag} = https, ${primary_domain}, ${port}, ${proxy_user}, ${proxy_pass}, sni=${primary_domain}, tls13=true"
+    echo ""
+    echo -e "  ${YELLOW}命令行 HTTP/2 连通性测试:${PLAIN}"
+    echo -e "  curl -I --proxy-http2 -x https://${proxy_user}:${proxy_pass}@${primary_domain}:${port} https://www.cloudflare.com"
     echo ""
     echo -e "  ${YELLOW}常用管理命令:${PLAIN}"
     echo -e "  systemctl status  ${SERVICE_NAME}      # 查看状态"
@@ -372,13 +558,16 @@ uninstall() {
     rm -f "${INSTALL_DIR}/${BINARY_NAME}"
 
     local del_config=""
-    read -rp "是否删除配置文件和证书缓存？[y/N]: " del_config || del_config=""
+    prompt_read "是否删除配置文件、证书缓存及专用系统用户？[y/N]: " del_config || del_config=""
     if [[ "$del_config" =~ ^[Yy]$ ]]; then
         rm -rf "$CONFIG_DIR"
         rm -rf "$DATA_DIR"
-        info "配置文件和数据已删除"
+        if id -u "$SERVICE_USER" &>/dev/null; then
+            userdel "$SERVICE_USER" 2>/dev/null || true
+        fi
+        info "配置文件、证书缓存及系统用户已删除"
     else
-        info "保留配置文件: ${CONFIG_DIR}/env"
+        info "已保留配置文件 (${CONFIG_DIR}/env) 和证书缓存 (${DATA_DIR})"
     fi
 
     info "卸载完成！"
@@ -391,16 +580,33 @@ update() {
         exit 1
     fi
 
-    info "正在更新 represents3..."
+    local cur_ver latest_ver
+    cur_ver=$(get_installed_version)
+    info "当前已安装版本: ${cur_ver}"
+
     install_dependencies
+    latest_ver=$(get_latest_version)
+    if [[ -n "$latest_ver" && "$cur_ver" == "$latest_ver" ]]; then
+        local force=""
+        prompt_read "当前已是最新版本 (${cur_ver})，是否仍重新下载覆盖并刷新服务单元？[y/N]: " force || force=""
+        if [[ ! "$force" =~ ^[Yy]$ ]]; then
+            info "已取消更新"
+            return 0
+        fi
+    fi
+
     download_and_install
+    # 同步刷新用户权限与新版 systemd 单元（平滑兼容从 v1.0.0 旧版升级）
+    ensure_service_user_and_dirs
+    write_service_unit
+    systemctl daemon-reload
     systemctl restart "$SERVICE_NAME"
 
     sleep 2
     if systemctl is-active --quiet "$SERVICE_NAME"; then
-        info "更新成功并已重启！"
+        info "更新成功并已重启！当前版本: $(get_installed_version)"
     else
-        warn "更新后服务启动失败，请检查: journalctl -u ${SERVICE_NAME} -f"
+        warn "更新后服务启动失败，请检查: journalctl -u ${SERVICE_NAME} -n 50 --no-pager"
     fi
 }
 
@@ -411,6 +617,7 @@ start_menu() {
         echo -e "${CYAN} ================================================== ${PLAIN}"
         echo -e "${CYAN}  represents3 - HTTPS 正向代理 一键管理脚本${PLAIN}"
         echo -e "${CYAN}  项目: https://github.com/yeahwu/represents3${PLAIN}"
+        echo -e "${CYAN}  当前版本: $(get_installed_version)${PLAIN}"
         echo -e "${CYAN}  系统: Ubuntu / Debian / CentOS / RHEL / Arch${PLAIN}"
         echo -e "${CYAN} ================================================== ${PLAIN}"
         echo ""
@@ -425,7 +632,7 @@ start_menu() {
         echo ""
 
         local num=""
-        read -rp "请输入数字: " num || exit 0
+        prompt_read "请输入数字 [0-7]: " num || exit 0
 
         case "$num" in
             1)
@@ -487,11 +694,58 @@ start_menu() {
                 exit 0
                 ;;
             *)
-                error "请输入正确的数字"
+                error "请输入正确的数字 [0-7]"
                 sleep 1
                 ;;
         esac
     done
 }
 
-start_menu
+# 支持命令行子命令直达（如 ./install.sh install | update | uninstall | status | info | restart | log）
+case "${1:-}" in
+    install)
+        check_root
+        check_systemd
+        install_dependencies
+        download_and_install
+        configure
+        install_service
+        show_info
+        ;;
+    update)
+        check_root
+        check_systemd
+        update
+        ;;
+    uninstall)
+        check_root
+        check_systemd
+        uninstall
+        ;;
+    status)
+        check_systemd
+        systemctl status "$SERVICE_NAME" --no-pager || true
+        ;;
+    info)
+        check_root
+        [[ -f "${CONFIG_DIR}/env" ]] && show_info || { error "未找到配置文件，请先安装"; exit 1; }
+        ;;
+    restart)
+        check_root
+        check_systemd
+        systemctl restart "$SERVICE_NAME"
+        systemctl status "$SERVICE_NAME" --no-pager || true
+        ;;
+    log|logs)
+        check_root
+        check_systemd
+        journalctl -u "$SERVICE_NAME" -f
+        ;;
+    "")
+        start_menu
+        ;;
+    *)
+        echo "用法: $0 [install|update|uninstall|status|info|restart|log]"
+        exit 1
+        ;;
+esac
