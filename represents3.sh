@@ -208,11 +208,11 @@ ensure_service_user_and_dirs() {
     install -d -m 0700 -o "$SERVICE_USER" -g "$SERVICE_USER" "$DATA_DIR"
     install -d -m 0700 -o "$SERVICE_USER" -g "$SERVICE_USER" "${DATA_DIR}/cert-cache"
 
-    # 兼容旧版以 root 运行遗留的文件属主，确保降权后仍可读写配置和证书缓存
+    # 兼容旧版遗留文件属主：证书目录归服务用户读写，配置文件归 root 所有、服务组只读 (0640)
     chown -R "${SERVICE_USER}:${SERVICE_USER}" "$DATA_DIR"
     if [[ -f "${CONFIG_DIR}/env" ]]; then
-        chown "${SERVICE_USER}:${SERVICE_USER}" "${CONFIG_DIR}/env"
-        chmod 0600 "${CONFIG_DIR}/env"
+        chown "root:${SERVICE_USER}" "${CONFIG_DIR}/env"
+        chmod 0640 "${CONFIG_DIR}/env"
     fi
 }
 
@@ -443,8 +443,8 @@ configure() {
     local proxy_pass
     proxy_pass=$(set +o pipefail; LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c 16)
 
-    # 先以 0600 权限创建再写入，防止凭据短暂暴露
-    install -m 0600 -o "$SERVICE_USER" -g "$SERVICE_USER" /dev/null "${CONFIG_DIR}/env"
+    # 先以 0640 (root:represents3 只读隔离) 权限创建再写入，防止凭据短暂暴露
+    install -m 0640 -o root -g "$SERVICE_USER" /dev/null "${CONFIG_DIR}/env"
     cat > "${CONFIG_DIR}/env" <<EOF
 # represents3 配置文件
 # 由安装脚本自动生成于 $(date '+%Y-%m-%d %H:%M:%S')
@@ -504,9 +504,9 @@ StateDirectoryMode=0700
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 
-LimitNOFILE=65535
+LimitNOFILE=1048576
 KillSignal=SIGTERM
-TimeoutStopSec=15s
+TimeoutStopSec=20s
 
 Restart=on-failure
 RestartSec=5s
