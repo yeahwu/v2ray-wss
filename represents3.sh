@@ -163,6 +163,12 @@ extract_port() {
     printf '%s' "${addr##*:}"
 }
 
+port_conflict_detail() {
+    local port="$1"
+    command -v ss &>/dev/null || return 0
+    ss -tlnp "sport = :${port}" 2>/dev/null | grep -v '^State' | grep -v "\"${BINARY_NAME}\"" || true
+}
+
 check_ports() {
     command -v ss &>/dev/null || return 0
 
@@ -181,7 +187,7 @@ check_ports() {
     (( ${#ports[@]} > 0 )) || return 0
 
     for port in "${ports[@]}"; do
-        conflict=$(ss -tlnp "sport = :${port}" 2>/dev/null | grep -v '^State' | grep -v "\"${BINARY_NAME}\"" || true)
+        conflict=$(port_conflict_detail "$port")
         if [[ -n "$conflict" ]]; then
             warn "端口 ${port} 已被其他进程占用，可能导致服务启动或证书申请失败："
             echo "$conflict"
@@ -319,6 +325,9 @@ download_and_install() {
     # 自检二进制是否可在当前架构正常运行
     if ver_out=$("$tmp_bin" --version 2>/dev/null); then
         info "二进制自检通过: ${ver_out}"
+    else
+        error "二进制自检失败（可能架构不匹配或文件损坏），已中止安装！"
+        exit 1
     fi
 
     # 同目录 mv 原子替换正在运行的二进制
@@ -358,26 +367,61 @@ configure() {
         warn "域名格式无效（且不能使用 example.com），请重新输入（例如: proxy.yourdomain.com）"
     done
 
-    # 2. HTTPS 监听端口（支持非 443 端口）
-    local https_port=""
+    # 2. HTTPS 监听端口（支持非 443 端口，禁止使用 80 端口并检查占用）
+    local https_port="" port_conflict=""
     while true; do
         prompt_read "请输入 HTTPS 代理监听端口 [回车默认 443]: " https_port || exit 1
         https_port=$(printf '%s' "$https_port" | tr -d '[:space:]')
         https_port="${https_port:-443}"
-        if validate_port "$https_port"; then
-            break
+        if ! validate_port "$https_port"; then
+            warn "端口号无效，请输入 1-65535 之间的整数"
+            continue
         fi
-        warn "端口号无效，请输入 1-65535 之间的整数"
+        if [[ "$https_port" == "80" ]]; then
+            warn "HTTPS 代理端口不能设为 80（80 端口用于 ACME HTTP-01 验证），请更换其他端口"
+            continue
+        fi
+        port_conflict=$(port_conflict_detail "$https_port")
+        if [[ -n "$port_conflict" ]]; then
+            warn "端口 ${https_port} 当前已被其他进程占用："
+            echo "$port_conflict"
+            local use_occupied=""
+            prompt_read "是否仍继续使用端口 ${https_port}？[y/N]: " use_occupied || use_occupied=""
+            if [[ ! "$use_occupied" =~ ^[Yy]$ ]]; then
+                continue
+            fi
+        fi
+        break
     done
 
-    # 3. ACME HTTP-01 选项（端口为 443 时支持 TLS-ALPN-01 免 80 端口；非 443 端口需 80 端口签证书）
-    local listen_http=":80"
+    # 3. ACME HTTP-01 选项（端口为 443 时支持 TLS-ALPN-01 免 80 端口；非 443 端口必须依赖 80 端口签证书）
+    local listen_http=":80" conflict_80=""
+    conflict_80=$(port_conflict_detail "80")
     if [[ "$https_port" == "443" ]]; then
-        local disable_http80=""
-        prompt_read "是否开启 80 端口辅助证书验证？(若 80 被占用可选 n，仅靠 443 TLS-ALPN-01 签发) [Y/n]: " disable_http80 || disable_http80=""
-        if [[ "$disable_http80" =~ ^[Nn]$ ]]; then
-            listen_http="off"
+        if [[ -n "$conflict_80" ]]; then
+            warn "检测到 80 端口已被其他进程占用，默认关闭 80 端口（仅靠 443 TLS-ALPN-01 签发证书）："
+            echo "$conflict_80"
+            local force_http80=""
+            prompt_read "是否仍强行开启 80 端口监听？[y/N]: " force_http80 || force_http80=""
+            if [[ ! "$force_http80" =~ ^[Yy]$ ]]; then
+                listen_http="off"
+            fi
+        else
+            local disable_http80=""
+            prompt_read "是否开启 80 端口辅助证书验证？(若 80 被占用可选 n，仅靠 443 TLS-ALPN-01 签发) [Y/n]: " disable_http80 || disable_http80=""
+            if [[ "$disable_http80" =~ ^[Nn]$ ]]; then
+                listen_http="off"
+            fi
         fi
+    else
+        if [[ -n "$conflict_80" ]]; then
+            error "非 443 端口 (${https_port}) 必须依赖 80 端口签发证书，但当前 80 端口已被占用："
+            echo "$conflict_80"
+            error "请先释放 80 端口，或改用 443 端口后重试！"
+            exit 1
+        fi
+        info "当前使用非 443 端口 (${https_port})，将通过 80 端口完成 Let's Encrypt 证书验证"
+        warn "请确保防火墙/云安全组已放行公网 TCP 80 和 TCP ${https_port} 端口"
     fi
 
     # 4. ACME 联系邮箱（默认留空，避免无效邮箱导致拒签）
@@ -531,6 +575,9 @@ show_info() {
     echo ""
     echo -e "  ${YELLOW}Surge / Loon 节点配置:${PLAIN}"
     echo -e "  ${tag} = https, ${primary_domain}, ${port}, ${proxy_user}, ${proxy_pass}, sni=${primary_domain}, tls13=true"
+    echo ""
+    echo -e "  ${YELLOW}Clash / Mihomo 节点配置:${PLAIN}"
+    echo -e "  - { name: \"${tag}\", type: http, server: \"${primary_domain}\", port: ${port}, username: \"${proxy_user}\", password: \"${proxy_pass}\", tls: true, sni: \"${primary_domain}\" }"
     echo ""
     echo -e "  ${YELLOW}命令行 HTTP/2 连通性测试:${PLAIN}"
     echo -e "  curl -I --proxy-http2 -x https://${proxy_user}:${proxy_pass}@${primary_domain}:${port} https://www.cloudflare.com"
