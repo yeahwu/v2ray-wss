@@ -116,11 +116,26 @@ http {
 EOF
 }
 
-acme_ssl(){    
-    curl https://get.acme.sh | sh -s email=my@example.com
+acme_ssl(){
+    curl https://get.acme.sh | sh
+    ~/.acme.sh/acme.sh --set-default-ca --server letsencrypt
+
     mkdir -p /etc/letsencrypt/live/$domain
-    ~/.acme.sh/acme.sh --issue -d $domain --standalone --keylength ec-256 --pre-hook "systemctl stop nginx" --post-hook "~/.acme.sh/acme.sh --installcert -d $domain --ecc --fullchain-file /etc/letsencrypt/live/$domain/fullchain.pem --key-file /etc/letsencrypt/live/$domain/privkey.pem --reloadcmd \"systemctl start nginx\""
+
+    ~/.acme.sh/acme.sh --issue -d "$domain" --standalone --keylength ec-256 \
+        --pre-hook "systemctl stop nginx"
+
+    if [ $? -ne 0 ]; then
+        echo "Error: SSL 证书申请失败！请检查域名是否正确解析到本机 IP，以及防火墙是否放行 80 端口。"
+        exit 1
+    fi
+    
+    ~/.acme.sh/acme.sh --install-cert -d "$domain" --ecc \
+        --fullchain-file /etc/letsencrypt/live/$domain/fullchain.pem \
+        --key-file /etc/letsencrypt/live/$domain/privkey.pem \
+        --reloadcmd "systemctl restart nginx"
 }
+
 
 install_v2ray(){    
     bash <(curl -L https://raw.githubusercontent.com/v2fly/fhs-install-v2ray/master/install-release.sh)
