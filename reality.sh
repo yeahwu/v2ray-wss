@@ -12,6 +12,7 @@ fi
 SERVER_IP=""
 LOG_FILE="/var/log/reality_install.log"
 BACKUP_DIR="/tmp/reality_backup_$(date +%s)"
+XRAY_MODIFIED=false
 
 # 创建日志目录
 mkdir -p "$(dirname "$LOG_FILE")" 2>/dev/null
@@ -63,7 +64,6 @@ log_info() {
 # 错误处理函数
 exit_with_error() {
     print_red "错误: $1"
-    [[ -n "$LOG_FILE" ]] && echo "[$(date '+%Y-%m-%d %H:%M:%S')] 错误: $1" >> "$LOG_FILE"
     cleanup_on_error
     exit 1
 }
@@ -71,12 +71,17 @@ exit_with_error() {
 # 清理函数
 cleanup_on_error() {
     log_info "执行错误清理..."
-    if command_exists systemctl; then
-        systemctl stop xray.service 2>/dev/null || true
-    elif command_exists service; then
-        service xray stop 2>/dev/null || true
+    if [[ "$XRAY_MODIFIED" == "true" ]]; then
+        if [[ -f "$BACKUP_DIR/config.json.backup" ]]; then
+            cp "$BACKUP_DIR/config.json.backup" /usr/local/etc/xray/config.json 2>/dev/null || true
+        elif command_exists systemctl; then
+            systemctl stop xray.service 2>/dev/null || true
+        elif command_exists service; then
+            service xray stop 2>/dev/null || true
+        fi
     fi
     rm -f /tmp/xray-install.sh
+    rm -rf "$BACKUP_DIR" 2>/dev/null || true
     log_info "错误清理完成"
 }
 
@@ -91,8 +96,7 @@ command_exists() {
 # 验证端口参数
 validate_port() {
     local port_to_check="$1"
-    if [[ ! "$port_to_check" =~ ^[0-9]+$ ]] || [[ "$port_to_check" -lt 1 ]] || [[ "$port_to_check" -gt 65535 ]]; then
-        exit_with_error "端口号无效: $port_to_check (必须在1-65535之间)"
+    if [[ ! "$port_to_check" =~ ^[0-9]{1,5}$ ]] || (( 10#$port_to_check < 1 || 10#$port_to_check > 65535 )); then
         return 1
     fi
     return 0
@@ -101,8 +105,7 @@ validate_port() {
 # 验证域名格式
 validate_domain() {
     local domain_to_check="$1"
-    if [[ ! "$domain_to_check" =~ ^[a-zA-Z0-9]([a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?)*$ ]]; then
-        exit_with_error "域名格式无效: $domain_to_check"
+    if [[ ! "$domain_to_check" =~ ^[a-zA-Z0-9]([a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?)+$ ]]; then
         return 1
     fi
     return 0
@@ -150,18 +153,18 @@ detect_package_manager() {
             log_info "等待dpkg锁释放..."
             sleep 3
         done
-    elif command_exists yum; then
-        PKG_MANAGER="yum"
-        PKG_UPDATE="yum makecache"
-        PKG_INSTALL="yum install -y"
-        # 安装EPEL仓库
-        yum install -y epel-release 2>/dev/null || true
     elif command_exists dnf; then
         PKG_MANAGER="dnf"
         PKG_UPDATE="dnf makecache"
         PKG_INSTALL="dnf install -y"
         # 安装EPEL仓库
         dnf install -y epel-release 2>/dev/null || true
+    elif command_exists yum; then
+        PKG_MANAGER="yum"
+        PKG_UPDATE="yum makecache"
+        PKG_INSTALL="yum install -y"
+        # 安装EPEL仓库
+        yum install -y epel-release 2>/dev/null || true
     elif command_exists zypper; then
         PKG_MANAGER="zypper"
         PKG_UPDATE="zypper ref"
@@ -202,7 +205,7 @@ check_service_manager() {
 get_server_ip_silent() {
     local server_ip=""
     local ip_sources=(
-        "http://www.cloudflare.com/cdn-cgi/trace"
+        "https://www.cloudflare.com/cdn-cgi/trace"
         "https://ipv4.icanhazip.com/"
         "https://ipinfo.io/ip"
         "https://api.ipify.org"
@@ -212,7 +215,7 @@ get_server_ip_silent() {
     # 优先尝试IPv4
     for source in "${ip_sources[@]}"; do
         if [[ "$source" == *"cloudflare"* ]]; then
-            server_ip=$(curl -s -4 --connect-timeout 10 --max-time 15 "$source" 2>/dev/null | grep "ip=" | awk -F "=" '{print $2}' | tr -d '\r\n' || true)
+            server_ip=$(curl -s -4 --connect-timeout 10 --max-time 15 "$source" 2>/dev/null | awk -F '=' '$1 == "ip" {print $2}' | tr -d '\r\n' || true)
         else
             server_ip=$(curl -s -4 --connect-timeout 10 --max-time 15 "$source" 2>/dev/null | tr -d '\r\n' || true)
         fi
@@ -240,7 +243,7 @@ get_server_ip_silent() {
     
     # 如果IPv4失败，尝试IPv6
     log_only "尝试获取IPv6地址..."
-    server_ip=$(curl -s -6 --connect-timeout 10 --max-time 15 "http://www.cloudflare.com/cdn-cgi/trace" 2>/dev/null | grep "ip=" | awk -F "=" '{print $2}' | tr -d '\r\n' || true)
+    server_ip=$(curl -s -6 --connect-timeout 10 --max-time 15 "https://www.cloudflare.com/cdn-cgi/trace" 2>/dev/null | awk -F '=' '$1 == "ip" {print $2}' | tr -d '\r\n' || true)
     
     # 基本IPv6验证
     if [[ "$server_ip" =~ ^[0-9a-fA-F:]+$ ]] && [[ "$server_ip" == *":"* ]]; then
@@ -249,7 +252,7 @@ get_server_ip_silent() {
         return 0
     fi
     
-    exit_with_error "无法获取服务器IP地址，请检查网络连接"
+    log_only "无法获取服务器IP地址"
     return 1
 }
 
@@ -264,12 +267,14 @@ generate_uuid() {
         # 回退到Python生成UUID
         uuid=$(python3 -c "import uuid; print(uuid.uuid4())" 2>/dev/null || \
                python -c "import uuid; print(uuid.uuid4())" 2>/dev/null || \
-               exit_with_error "无法生成UUID，请安装uuidgen或python")
+               return 1)
     fi
+    
+    uuid=$(printf '%s' "$uuid" | tr '[:upper:]' '[:lower:]' | tr -d ' \r\n\t')
     
     # 验证UUID格式
     if [[ ! "$uuid" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]; then
-        exit_with_error "生成的UUID格式无效: $uuid"
+        return 1
     fi
     
     echo "$uuid"
@@ -376,6 +381,7 @@ install_xray() {
     
     # 运行安装脚本带错误处理
     log_info "执行Xray安装脚本..."
+    XRAY_MODIFIED=true
     if ! timeout 600 bash "$script_path" install; then
         exit_with_error "Xray安装失败或超时"
     fi
@@ -615,6 +621,7 @@ EOF
     # 清理安装文件
     log_info "清理安装文件..."
     rm -f tcp-wss.sh install-release.sh reality.sh
+    rm -rf "$BACKUP_DIR" 2>/dev/null || true
     
     clear
 }
@@ -627,6 +634,9 @@ generate_client_config() {
     if [[ -z "$SERVER_IP" || -z "$PORT_NUMBER" || -z "$UUID" || -z "$RE_PUBLIC_KEY" || -z "$SERVER_SNI" ]]; then
         exit_with_error "生成客户端配置时缺少必要参数"
     fi
+    
+    local server_host="$SERVER_IP"
+    [[ "$server_host" == *:* ]] && server_host="[${server_host}]"
     
     # 生成客户端配置文件
     cat > /usr/local/etc/xray/reclient.json <<EOF
@@ -643,7 +653,7 @@ generate_client_config() {
     "SNI": "$SERVER_SNI",
     "shortIds": "88"
 },
-"连接链接": "vless://$UUID@$SERVER_IP:$PORT_NUMBER?encryption=none&flow=xtls-rprx-vision&security=reality&sni=$SERVER_SNI&fp=chrome&pbk=$RE_PUBLIC_KEY&sid=88&type=tcp&headerType=none#1024-reality"
+"连接链接": "vless://$UUID@$server_host:$PORT_NUMBER?encryption=none&flow=xtls-rprx-vision&security=reality&sni=$SERVER_SNI&fp=chrome&pbk=$RE_PUBLIC_KEY&sid=88&type=tcp&headerType=none#1024-reality"
 }
 EOF
     
@@ -664,6 +674,9 @@ display_xray_status() {
 
 # 显示客户端配置 - 完全干净版本，无日志输出
 display_client_config() {
+    local server_host="$SERVER_IP"
+    [[ "$server_host" == *:* ]] && server_host="[${server_host}]"
+
     echo
     display_green "安装已经完成"
     echo
@@ -681,7 +694,7 @@ display_client_config() {
     display_green "========================================"
     echo
     display_green "客户端连接链接："
-    echo "vless://$UUID@$SERVER_IP:$PORT_NUMBER?encryption=none&flow=xtls-rprx-vision&security=reality&sni=$SERVER_SNI&fp=chrome&pbk=$RE_PUBLIC_KEY&sid=88&type=tcp&headerType=none#1024-reality"
+    echo "vless://$UUID@$server_host:$PORT_NUMBER?encryption=none&flow=xtls-rprx-vision&security=reality&sni=$SERVER_SNI&fp=chrome&pbk=$RE_PUBLIC_KEY&sid=88&type=tcp&headerType=none#1024-reality"
     echo
     display_green "配置信息已保存到: /usr/local/etc/xray/reclient.json"
     if [[ -n "$LOG_FILE" ]]; then
@@ -694,21 +707,20 @@ get_user_input() {
     log_info "获取用户配置参数..."
     
     # 生成UUID
-    UUID=$(generate_uuid)
+    UUID=$(generate_uuid) || exit_with_error "无法生成有效的UUID，请安装uuidgen或python"
     log_info "已生成UUID: $UUID"
     
     # 获取端口号
-    local port_input
-    read -r -t 15 -p "回车或等待15秒为默认端口443，或者自定义端口请输入(1-65535)："  port_input
+    local port_input=""
+    read -r -t 15 -p "回车或等待15秒为默认端口443，或者自定义端口请输入(1-65535)：" port_input || echo ""
     if [[ -z "$port_input" ]]; then
         PORT_NUMBER=443
-        echo ""
     else
         if ! validate_port "$port_input"; then
             PORT_NUMBER=443
             print_yellow "端口号无效，使用默认端口443"
         else
-            PORT_NUMBER="$port_input"
+            PORT_NUMBER=$((10#$port_input))
         fi
     fi
     log_info "使用端口: $PORT_NUMBER"
@@ -716,11 +728,10 @@ get_user_input() {
     echo
     
     # 获取SNI
-    local sni_input
-    read -r -t 30 -p "回车或等待30秒为默认域名 www.amazon.com，或者自定义SNI请输入："  sni_input
+    local sni_input=""
+    read -r -t 30 -p "回车或等待30秒为默认域名 www.amazon.com，或者自定义SNI请输入：" sni_input || echo ""
     if [[ -z "$sni_input" ]]; then
         SERVER_SNI="www.amazon.com"
-        echo ""
     else
         if ! validate_domain "$sni_input"; then
             SERVER_SNI="www.amazon.com"
@@ -747,7 +758,7 @@ main() {
     
     # 获取服务器IP - 静默获取IP，不在屏幕输出任何日志
     log_only "尝试获取服务器IP地址..."
-    SERVER_IP=$(get_server_ip_silent)
+    SERVER_IP=$(get_server_ip_silent) || exit_with_error "无法获取服务器IP地址，请检查网络连接"
     log_only "服务器IP地址: $SERVER_IP"
     
     # 安装Xray

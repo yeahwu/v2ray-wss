@@ -50,23 +50,20 @@ install_packages() {
         echo "使用 APT 包管理器..."
         apt-get update -y
         apt-get install -y curl wget openssl gawk ca-certificates
-    elif command -v yum &> /dev/null; then
-        echo "使用 YUM 包管理器..."
-        yum update -y
-        yum install -y epel-release
-        yum install -y curl wget openssl gawk ca-certificates
     elif command -v dnf &> /dev/null; then
         echo "使用 DNF 包管理器..."
-        dnf update -y
         dnf install -y curl wget openssl gawk ca-certificates
+    elif command -v yum &> /dev/null; then
+        echo "使用 YUM 包管理器..."
+        yum install -y epel-release || true
+        yum install -y curl wget openssl gawk ca-certificates
     elif command -v zypper &> /dev/null; then
         echo "使用 Zypper 包管理器..."
         zypper refresh
         zypper install -y curl wget openssl gawk ca-certificates
     elif command -v pacman &> /dev/null; then
         echo "使用 Pacman 包管理器..."
-        pacman -Syu --noconfirm
-        pacman -S --noconfirm curl wget openssl gawk ca-certificates
+        pacman -Sy --noconfirm curl wget openssl gawk ca-certificates
     else
         echo "错误: 未找到支持的包管理器!"
         echo "请手动安装以下依赖: curl wget openssl gawk ca-certificates"
@@ -95,7 +92,7 @@ generate_password() {
 
 # 获取端口
 get_port() {
-    read -t 15 -p "回车或等待15秒为随机端口，或者自定义端口请输入(1-65535): " SERVER_PORT
+    read -r -t 15 -p "回车或等待15秒为随机端口，或者自定义端口请输入(1-65535): " SERVER_PORT || echo ""
     if [ -z "$SERVER_PORT" ]; then
         if command -v shuf &> /dev/null; then
             SERVER_PORT=$(shuf -i 2000-65000 -n 1)
@@ -104,28 +101,29 @@ get_port() {
         fi
     fi
     
-    if ! [[ "$SERVER_PORT" =~ ^[0-9]+$ ]] || [ "$SERVER_PORT" -lt 1 ] || [ "$SERVER_PORT" -gt 65535 ]; then
-        echo "错误: 端口必须是 1-65535 之间的数字"
+    if ! [[ "$SERVER_PORT" =~ ^[0-9]{1,5}$ ]] || (( 10#$SERVER_PORT < 1 || 10#$SERVER_PORT > 65535 )); then
+        echo "错误: 端口必须是 1-65535 之间的数字" >&2
         exit 1
     fi
+    SERVER_PORT=$((10#$SERVER_PORT))
 }
 
 # 获取服务器IP
 get_server_ip() {
-    local server_ip
-    server_ip=$(curl -s -4 --connect-timeout 10 http://www.cloudflare.com/cdn-cgi/trace | grep "ip" | awk -F "[=]" '{print $2}')
+    local server_ip=""
+    server_ip=$(curl -fs -4 --connect-timeout 10 --max-time 15 https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null | awk -F= '$1 == "ip" {print $2}' | tr -d '\r\n')
     if [[ -z "${server_ip}" ]]; then
-        server_ip=$(curl -s -6 --connect-timeout 10 http://www.cloudflare.com/cdn-cgi/trace | grep "ip" | awk -F "[=]" '{print $2}')
+        server_ip=$(curl -fs -6 --connect-timeout 10 --max-time 15 https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null | awk -F= '$1 == "ip" {print $2}' | tr -d '\r\n')
     fi    
     if [[ -z "${server_ip}" ]]; then
-        server_ip=$(curl -s --connect-timeout 10 ifconfig.me)
+        server_ip=$(curl -fs --connect-timeout 10 --max-time 15 https://ifconfig.me 2>/dev/null | tr -d '\r\n')
     fi    
     if [[ -z "${server_ip}" ]]; then
-        server_ip=$(curl -s --connect-timeout 10 ipinfo.io/ip)
+        server_ip=$(curl -fs --connect-timeout 10 --max-time 15 https://ipinfo.io/ip 2>/dev/null | tr -d '\r\n')
     fi    
     if [[ -z "${server_ip}" ]]; then
-        echo "错误: 无法获取服务器IP地址"
-        exit 1
+        echo -e "${RED}错误: 无法获取服务器IP地址${RESET}" >&2
+        return 1
     fi
     echo "${server_ip}"
 }
@@ -138,6 +136,10 @@ install_hysteria2() {
     generate_password
     echo "获取端口配置..."
     get_port
+    echo "获取服务器IP..."
+    SERVER_IP=$(get_server_ip) || exit 1
+    SERVER_HOST="$SERVER_IP"
+    [[ "$SERVER_HOST" == *:* ]] && SERVER_HOST="[${SERVER_HOST}]"
     echo "下载并安装 Hysteria2..."
     if ! bash <(curl -fsSL https://get.hy2.sh/); then
         echo "错误: Hysteria2 安装失败"
@@ -152,9 +154,6 @@ install_hysteria2() {
         -subj "/CN=bing.com" -days 36500; then
         echo "错误: SSL证书生成失败"
         exit 1
-    fi
-    if id hysteria &> /dev/null; then
-        chown hysteria:hysteria /etc/hysteria/server.key /etc/hysteria/server.crt
     fi
     chmod 600 /etc/hysteria/server.key
     chmod 644 /etc/hysteria/server.crt
@@ -182,6 +181,12 @@ quic:
   initConnReceiveWindow: 67108864 
   maxConnReceiveWindow: 67108864 
 EOF
+    if id hysteria &> /dev/null; then
+        chown hysteria:hysteria /etc/hysteria/server.key /etc/hysteria/server.crt /etc/hysteria/config.yaml
+        chmod 640 /etc/hysteria/config.yaml
+    else
+        chmod 644 /etc/hysteria/config.yaml
+    fi
     echo "启动 Hysteria2 服务..."
     if check_systemd; then
         systemctl enable hysteria-server.service
@@ -192,7 +197,7 @@ EOF
     fi
     cat > /etc/hysteria/hyclient.json << EOF
 {
-"server": "$(get_server_ip):${SERVER_PORT}",
+"server": "${SERVER_HOST}:${SERVER_PORT}",
 "auth": "${HYSTERIA_PASSWORD}",
 "tls": {
   "sni": "bing.com",
@@ -206,6 +211,7 @@ EOF
 }
 }
 EOF
+    chmod 600 /etc/hysteria/hyclient.json
     rm -f tcp-wss.sh hy2.sh
     clear
 }
@@ -231,15 +237,13 @@ check_service_status() {
 
 # 输出客户端配置
 show_client_config() {
-    local server_ip
-    server_ip=$(get_server_ip)
-    local connection_link="${HYSTERIA_PASSWORD}@${server_ip}:${SERVER_PORT}/?insecure=1&sni=bing.com#1024-Hysteria2"
+    local connection_link="${HYSTERIA_PASSWORD}@${SERVER_HOST}:${SERVER_PORT}/?insecure=1&sni=bing.com#1024-Hysteria2"
 
     echo
     echo -e "${GREEN}===== Hysteria2 安装完成 =====${RESET}"
     echo
     echo -e "${CYAN}=========== 配置参数 =============${RESET}"
-    echo -e "服务器地址: ${YELLOW}${server_ip}${RESET}"
+    echo -e "服务器地址: ${YELLOW}${SERVER_IP}${RESET}"
     echo -e "端口: ${YELLOW}${SERVER_PORT}${RESET}"
     echo -e "密码: ${YELLOW}${HYSTERIA_PASSWORD}${RESET}"
     echo -e "SNI: ${YELLOW}bing.com${RESET}"
