@@ -138,9 +138,15 @@ configure_shadowsocks() {
 
     mkdir -p /etc/shadowsocks || return 1
 
+    # 内核禁用 IPv6（ipv6.disable=1）时无法绑定 ::，回退为仅 IPv4
+    local listen_addr="::"
+    if [[ ! -e /proc/net/if_inet6 ]]; then
+        listen_addr="0.0.0.0"
+    fi
+
     cat > /etc/shadowsocks/config.json <<EOF
 {
-    "server": "::",
+    "server": "${listen_addr}",
     "server_port": ${SS_PORT},
     "password": "${SS_PASSWORD}",
     "timeout": 600,
@@ -223,8 +229,9 @@ generate_client_info() {
     if [[ -n "$IP" ]]; then
         host="$IP"
         [[ "$host" == *:* ]] && host="[${host}]"
+        # SIP002：userinfo 使用 URL 安全且无填充的 Base64
         userinfo=$(printf 'aes-128-gcm:%s' "$SS_PASSWORD" |
-            base64 | tr -d '\n')
+            base64 | tr -d '\r\n=' | tr '+/' '-_')
         echo -e ""
         echo -e "${YELLOW}SS URL：${PLAIN}"
         echo "ss://${userinfo}@${host}:${SS_PORT}"

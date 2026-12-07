@@ -73,7 +73,13 @@ cleanup_on_error() {
     log_info "执行错误清理..."
     if [[ "$XRAY_MODIFIED" == "true" ]]; then
         if [[ -f "$BACKUP_DIR/config.json.backup" ]]; then
+            log_info "恢复原有Xray配置并重启服务..."
             cp "$BACKUP_DIR/config.json.backup" /usr/local/etc/xray/config.json 2>/dev/null || true
+            if command_exists systemctl; then
+                systemctl restart xray.service 2>/dev/null || true
+            elif command_exists service; then
+                service xray restart 2>/dev/null || true
+            fi
         elif command_exists systemctl; then
             systemctl stop xray.service 2>/dev/null || true
         elif command_exists service; then
@@ -105,7 +111,7 @@ validate_port() {
 # 验证域名格式
 validate_domain() {
     local domain_to_check="$1"
-    if [[ ! "$domain_to_check" =~ ^[a-zA-Z0-9]([a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?)+$ ]]; then
+    if [[ ! "$domain_to_check" =~ ^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)+$ ]]; then
         return 1
     fi
     return 0

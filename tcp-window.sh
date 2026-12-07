@@ -23,14 +23,12 @@ root soft  nofile   262144
 root hard  nofile   262144
 EOF
 
-# 确保 pam_limits 启用
-if ! grep -q '^session\s\+required\s\+pam_limits.so' /etc/pam.d/common-session 2>/dev/null; then
-    echo "session required pam_limits.so" >> /etc/pam.d/common-session
-fi
-
-if ! grep -q '^session\s\+required\s\+pam_limits.so' /etc/pam.d/common-session-noninteractive 2>/dev/null; then
-    echo "session required pam_limits.so" >> /etc/pam.d/common-session-noninteractive
-fi
+# 确保 pam_limits 启用（仅 Debian/Ubuntu 有 common-session；RHEL 系默认已在 system-auth 中启用）
+for pam_file in /etc/pam.d/common-session /etc/pam.d/common-session-noninteractive; do
+    if [ -f "$pam_file" ] && ! grep -q '^session\s\+required\s\+pam_limits.so' "$pam_file"; then
+        echo "session required pam_limits.so" >> "$pam_file"
+    fi
+done
 
 echo "[*] Configuring systemd default limits..."
 
@@ -73,7 +71,7 @@ EOF
 sysctl --system
 
 # 删除当前目录下的脚本文件 tcp-window.sh
-rm -- tcp-window.sh
+rm -f -- tcp-window.sh
 
 echo
 echo "[*] Done."

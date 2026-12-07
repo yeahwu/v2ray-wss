@@ -8,7 +8,6 @@ if [[ $EUID -ne 0 ]]; then
 fi
 
 install_precheck(){
-    timedatectl set-timezone Asia/Shanghai 2>/dev/null || true
     v2path=$(LC_ALL=C tr -dc 'a-z0-9' </dev/urandom | head -c 6)
     if [[ -r /proc/sys/kernel/random/uuid ]]; then
         v2uuid=$(cat /proc/sys/kernel/random/uuid)

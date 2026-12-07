@@ -154,7 +154,7 @@ validate_domains() {
 
 validate_port() {
     local p="$1"
-    [[ "$p" =~ ^[0-9]+$ ]] && (( p >= 1 && p <= 65535 ))
+    [[ "$p" =~ ^[0-9]{1,5}$ ]] && (( 10#$p >= 1 && 10#$p <= 65535 ))
 }
 
 extract_port() {
@@ -377,6 +377,7 @@ configure() {
             warn "端口号无效，请输入 1-65535 之间的整数"
             continue
         fi
+        https_port=$((10#$https_port))
         if [[ "$https_port" == "80" ]]; then
             warn "HTTPS 代理端口不能设为 80（80 端口用于 ACME HTTP-01 验证），请更换其他端口"
             continue
