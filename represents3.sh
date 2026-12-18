@@ -121,9 +121,27 @@ get_env_val() {
     val="${line#*=}"
     val="${val#"${val%%[![:space:]]*}"}"
 
-    if [[ "$val" =~ ^\"(.*)\"([[:space:]]*#.*)?$ ]]; then
-        printf '%s' "${BASH_REMATCH[1]}"
-        return 0
+    # 双引号值：处理反斜杠转义，读到第一个未转义的双引号为止（与程序的解析规则一致）
+    if [[ "${val:0:1}" == '"' ]]; then
+        local i=1 len=${#val} ch out=""
+        while (( i < len )); do
+            ch="${val:i:1}"
+            if [[ "$ch" == '\' ]] && (( i + 1 < len )); then
+                (( i++ ))
+                case "${val:i:1}" in
+                    n) out+=$'\n' ;;
+                    r) out+=$'\r' ;;
+                    t) out+=$'\t' ;;
+                    *) out+="${val:i:1}" ;;
+                esac
+            elif [[ "$ch" == '"' ]]; then
+                printf '%s' "$out"
+                return 0
+            else
+                out+="$ch"
+            fi
+            (( i++ ))
+        done
     fi
     if [[ "$val" =~ ^\'([^\']*)\'([[:space:]]*#.*)?$ ]]; then
         printf '%s' "${BASH_REMATCH[1]}"
@@ -306,11 +324,11 @@ download_and_install() {
         exit 1
     fi
 
-    # 若 Release 包含 SHA256SUMS.txt 则严格校验完整性
+    # 若 Release 包含 SHA256SUMS.txt 则严格校验完整性（按文件名整列精确匹配）
     if curl -fsSL -o "$tmp_sums" "$sums_url" 2>/dev/null && [[ -s "$tmp_sums" ]]; then
         if command -v sha256sum &>/dev/null; then
             info "正在校验 SHA-256 签名..."
-            if ! (cd "$TMP_DIR" && grep -F " ${asset_name}" SHA256SUMS.txt | sha256sum -c - --status); then
+            if ! (cd "$TMP_DIR" && awk -v f="$asset_name" '$2 == f || $2 == "*" f { print; found=1 } END { exit !found }' SHA256SUMS.txt | sha256sum -c - --status); then
                 error "二进制文件 SHA-256 校验失败，已中止安装！"
                 exit 1
             fi
@@ -545,8 +563,39 @@ install_service() {
 }
 
 # ===================== 状态信息 =====================
+# URL 编码（用于 curl 代理地址中的用户名和密码）
+urlencode() {
+    local LC_ALL=C s="$1" i c
+    for (( i = 0; i < ${#s}; i++ )); do
+        c="${s:i:1}"
+        case "$c" in
+            [A-Za-z0-9.~_-]) printf '%s' "$c" ;;
+            *) printf '%%%02X' "'$c" ;;
+        esac
+    done
+}
+
+# 转义反斜杠和双引号（用于 YAML / 双引号字段）
+escape_dquote() {
+    local s="$1"
+    s="${s//\\/\\\\}"
+    s="${s//\"/\\\"}"
+    printf '%s' "$s"
+}
+
+# 含逗号、引号、空白、# 或 ; 的字段加双引号包裹（用于 Quantumult X / Surge / Loon）
+quote_csv_field() {
+    local s="$1"
+    if [[ "$s" =~ [,\"[:space:]#\;] ]]; then
+        printf '"%s"' "$(escape_dquote "$s")"
+    else
+        printf '%s' "$s"
+    fi
+}
+
 show_info() {
     local ver domain primary_domain proxy_user proxy_pass listen_https listen_http port tag
+    local url_user url_pass yaml_user yaml_pass csv_user csv_pass
 
     ver=$(get_installed_version)
     domain=$(get_env_val "PROXY_DOMAINS")
@@ -558,6 +607,13 @@ show_info() {
     port=$(extract_port "${listen_https:-:443}")
     port="${port:-443}"
     tag=$(set +o pipefail; LC_ALL=C tr -dc 'a-z0-9' </dev/urandom | head -c 6)
+
+    url_user=$(urlencode "$proxy_user")
+    url_pass=$(urlencode "$proxy_pass")
+    yaml_user=$(escape_dquote "$proxy_user")
+    yaml_pass=$(escape_dquote "$proxy_pass")
+    csv_user=$(quote_csv_field "$proxy_user")
+    csv_pass=$(quote_csv_field "$proxy_pass")
 
     echo ""
     echo -e "${CYAN}================================================${PLAIN}"
@@ -572,16 +628,16 @@ show_info() {
     echo -e "  密码:       ${GREEN}${proxy_pass}${PLAIN}"
     echo ""
     echo -e "  ${YELLOW}Quantumult X 节点配置:${PLAIN}"
-    echo -e "  http=${primary_domain}:${port}, username=${proxy_user}, password=${proxy_pass}, over-tls=true, tls-verification=true, tls-host=${primary_domain}, udp-relay=false, tls13=true, tag=${tag}"
+    echo -e "  http=${primary_domain}:${port}, username=${csv_user}, password=${csv_pass}, over-tls=true, tls-verification=true, tls-host=${primary_domain}, udp-relay=false, tls13=true, tag=${tag}"
     echo ""
     echo -e "  ${YELLOW}Surge / Loon 节点配置:${PLAIN}"
-    echo -e "  ${tag} = https, ${primary_domain}, ${port}, ${proxy_user}, ${proxy_pass}, sni=${primary_domain}, tls13=true"
+    echo -e "  ${tag} = https, ${primary_domain}, ${port}, ${csv_user}, ${csv_pass}, sni=${primary_domain}, tls13=true"
     echo ""
     echo -e "  ${YELLOW}Clash / Mihomo 节点配置:${PLAIN}"
-    echo -e "  - { name: \"${tag}\", type: http, server: \"${primary_domain}\", port: ${port}, username: \"${proxy_user}\", password: \"${proxy_pass}\", tls: true, sni: \"${primary_domain}\" }"
+    echo -e "  - { name: \"${tag}\", type: http, server: \"${primary_domain}\", port: ${port}, username: \"${yaml_user}\", password: \"${yaml_pass}\", tls: true, sni: \"${primary_domain}\" }"
     echo ""
     echo -e "  ${YELLOW}命令行 HTTP/2 连通性测试:${PLAIN}"
-    echo -e "  curl -I --proxy-http2 -x https://${proxy_user}:${proxy_pass}@${primary_domain}:${port} https://www.cloudflare.com"
+    echo -e "  curl -I --proxy-http2 -x 'https://${url_user}:${url_pass}@${primary_domain}:${port}' https://www.cloudflare.com"
     echo ""
     echo -e "  ${YELLOW}常用管理命令:${PLAIN}"
     echo -e "  systemctl status  ${SERVICE_NAME}      # 查看状态"
