@@ -240,6 +240,7 @@ EOF
 
 run_remote_script(){
     local script_name="$1"
+    shift
     local url="https://raw.githubusercontent.com/yeahwu/v2ray-wss/main/${script_name}"
     if command -v curl >/dev/null 2>&1; then
         curl -fsSL "$url" -o "$script_name" || { echo "Error: 下载 ${script_name} 失败！" 1>&2; exit 1; }
@@ -249,7 +250,7 @@ run_remote_script(){
         echo "Error: 未找到 curl 或 wget，请先安装其中一个！" 1>&2
         exit 1
     fi
-    bash "$script_name"
+    bash "$script_name" "$@"
 }
 
 install_ssrust(){
@@ -265,7 +266,7 @@ install_hy2(){
 }
 
 install_https(){
-    run_remote_script "https.sh"
+    run_remote_script "represents3.sh" install
 }
 
 client_v2ray(){
@@ -300,7 +301,7 @@ start_menu(){
         echo " 2. 安装 v2ray+ws+tls"
         echo " 3. 安装 Reality(xtls-rprx-vision)"
         echo " 4. 安装 Hysteria2"
-        echo " 5. 安装 Https正向代理"
+        echo " 5. 安装 Https正向代理(represents3)"
         echo " 0. 退出脚本"
         echo
         read -r -p "请输入数字:" num
