@@ -141,10 +141,20 @@ install_hysteria2() {
     SERVER_HOST="$SERVER_IP"
     [[ "$SERVER_HOST" == *:* ]] && SERVER_HOST="[${SERVER_HOST}]"
     echo "下载并安装 Hysteria2..."
-    if ! bash <(curl -fsSL https://get.hy2.sh/); then
-        echo "错误: Hysteria2 安装失败"
+    # 先下载到文件再执行：bash <(curl ...) 在下载失败时仍返回成功
+    local installer
+    installer=$(mktemp) || exit 1
+    if ! curl -fsSL https://get.hy2.sh/ -o "$installer" || [[ ! -s "$installer" ]]; then
+        rm -f "$installer"
+        echo "错误: Hysteria2 安装脚本下载失败，请检查网络" >&2
         exit 1
     fi
+    if ! bash "$installer"; then
+        rm -f "$installer"
+        echo "错误: Hysteria2 安装失败" >&2
+        exit 1
+    fi
+    rm -f "$installer"
     echo "创建配置目录..."
     mkdir -p /etc/hysteria/
     echo "生成SSL证书..."
@@ -192,6 +202,11 @@ EOF
         systemctl enable hysteria-server.service
         systemctl restart hysteria-server.service
         sleep 2
+        if ! systemctl is-active --quiet hysteria-server.service; then
+            systemctl status hysteria-server.service --no-pager || true
+            echo "错误: Hysteria2 服务启动失败，请检查端口 ${SERVER_PORT} 是否被占用，或查看日志: journalctl -u hysteria-server -n 50 --no-pager" >&2
+            exit 1
+        fi
     else
         echo "请手动启动 Hysteria2 服务"
     fi

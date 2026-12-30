@@ -20,13 +20,13 @@ install_dependencies() {
 
     if command -v apt-get &>/dev/null; then
         apt-get update -q &&
-            apt-get install -y -q curl xz-utils jq || return 1
+            apt-get install -y -q curl xz-utils || return 1
     elif command -v dnf &>/dev/null; then
-        dnf -q install -y curl xz jq || return 1
+        dnf -q install -y curl xz || return 1
     elif command -v yum &>/dev/null; then
-        yum -q install -y curl xz jq || return 1
+        yum -q install -y curl xz || return 1
     else
-        echo -e "${RED}不支持的 Linux 发行版，请手动安装 curl、xz 和 jq。${PLAIN}" >&2
+        echo -e "${RED}不支持的 Linux 发行版，请手动安装 curl 和 xz。${PLAIN}" >&2
         return 1
     fi
 
@@ -92,7 +92,7 @@ install_shadowsocks() (
 
     version=$(curl -fsSL \
         https://api.github.com/repos/shadowsocks/shadowsocks-rust/releases/latest |
-        jq -er '.tag_name | select(type == "string" and length > 0)') || {
+        sed -nE 's/.*"tag_name"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/p') && [[ -n "$version" ]] || {
         echo -e "${RED}无法获取最新版本，请检查网络或 GitHub API 限制。${PLAIN}" >&2
         return 1
     }

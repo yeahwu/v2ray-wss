@@ -762,13 +762,13 @@ main() {
     # 获取用户输入
     get_user_input
     
-    # 获取服务器IP - 静默获取IP，不在屏幕输出任何日志
+    # 安装Xray
+    install_xray
+    
+    # 获取服务器IP - 静默获取IP，不在屏幕输出任何日志（依赖 curl，须在安装依赖之后执行）
     log_only "尝试获取服务器IP地址..."
     SERVER_IP=$(get_server_ip_silent) || exit_with_error "无法获取服务器IP地址，请检查网络连接"
     log_only "服务器IP地址: $SERVER_IP"
-    
-    # 安装Xray
-    install_xray
     
     # 生成密钥
     generate_keys
